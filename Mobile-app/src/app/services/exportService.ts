@@ -155,4 +155,79 @@ export class ExportService {
       webDownloadUrl: () => ({ url: base64DataUrl, revoke: false }),
     });
   }
+
+  /**
+   * Mengekspor beberapa gambar PNG terpisah sekaligus (1 log = 1 file PNG HD).
+   * Di Android native: menyimpan seluruh file lalu membuka dialog Share multi-file sekaligus.
+   */
+  public static async exportMultipleImages(
+    items: Array<{ filename: string; base64DataUrl: string }>
+  ): Promise<number> {
+    if (!items || items.length === 0) return 0;
+
+    if (items.length === 1) {
+      const ok = await this.exportImage(items[0].filename, items[0].base64DataUrl);
+      return ok ? 1 : 0;
+    }
+
+    try {
+      if (Capacitor.isNativePlatform()) {
+        const savedUris: string[] = [];
+        let allInPublicDocs = true;
+
+        for (const item of items) {
+          const rawBase64 = item.base64DataUrl.replace(/^data:image\/[a-z]+;base64,/, "");
+          const { uri, inPublicDocuments } = await this.writeNativeWithFallback(item.filename, rawBase64);
+          savedUris.push(uri);
+          if (!inPublicDocuments) allInPublicDocs = false;
+        }
+
+        try {
+          const canShareRes = await Share.canShare();
+          if (canShareRes.value && savedUris.length > 0) {
+            await Share.share({
+              files: savedUris,
+              dialogTitle: `Simpan atau Bagikan ${savedUris.length} Gambar PNG`,
+            });
+            dialogService.toast.success(`${savedUris.length} gambar PNG siap dibagikan`, {
+              description: items.map((i) => i.filename).slice(0, 2).join(", ") + (items.length > 2 ? ` (+${items.length - 2} lainnya)` : ""),
+            });
+          } else {
+            dialogService.toast.success(
+              allInPublicDocs
+                ? `${savedUris.length} gambar tersimpan di Dokumen`
+                : `${savedUris.length} gambar tersimpan di penyimpanan aplikasi`
+            );
+          }
+        } catch {
+          dialogService.toast.success(
+            allInPublicDocs
+              ? `${savedUris.length} gambar tersimpan di Dokumen`
+              : `${savedUris.length} gambar siap di penyimpanan lokal`
+          );
+        }
+
+        return savedUris.length;
+      } else {
+        for (let i = 0; i < items.length; i++) {
+          const item = items[i];
+          const a = document.createElement("a");
+          a.href = item.base64DataUrl;
+          a.download = item.filename;
+          a.click();
+          if (i < items.length - 1) {
+            await new Promise((r) => setTimeout(r, 150));
+          }
+        }
+        dialogService.toast.success(`${items.length} gambar PNG berhasil diunduh`);
+        return items.length;
+      }
+    } catch (err) {
+      console.error("Gagal mengekspor batch gambar:", err);
+      dialogService.toast.error("Gagal menyimpan kumpulan gambar", {
+        description: err instanceof Error ? err.message : String(err),
+      });
+      return 0;
+    }
+  }
 }

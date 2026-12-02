@@ -1,22 +1,166 @@
 import { useState, useEffect, useCallback } from "react";
 import { motion, AnimatePresence } from "motion/react";
-import { X, Download, Trash2, RefreshCw, Eye, HardDrive, ShieldCheck, Pencil } from "lucide-react";
+import {
+  X,
+  Download,
+  Trash2,
+  RefreshCw,
+  Eye,
+  HardDrive,
+  ShieldCheck,
+  Pencil,
+  Camera,
+  ArrowLeft,
+  UserX,
+  Plus,
+  FileSpreadsheet,
+} from "lucide-react";
 import {
   databaseService,
   AuthLogRecord,
   RegLogRecord,
   SystemLogRecord,
   UserProfile,
+  IntruderSlot,
 } from "../services/databaseService";
 import { LogDetailModal } from "./LogDetailModal";
 import { ExportService } from "../services/exportService";
+import { renderLogDetailToPng, parseRecordDetails } from "../services/logScreenshotService";
 import { useBLE } from "../context/BLEContext";
 import { useDialog } from "../context/CustomDialogContext";
 
 type TabType = "autentikasi" | "registrasi" | "sistem";
 
+interface FocusedEntity {
+  kind: "slot" | "intruder";
+  id: number;
+  name: string;
+  regLog?: RegLogRecord;
+}
+
 const MONO = "JetBrains Mono, monospace";
 const SANS = "Inter, sans-serif";
+
+function isBypassAuthRecord(r: AuthLogRecord): boolean {
+  return Boolean(
+    r.status === "BYPASS" ||
+      (r.userId && (r.userId.toLowerCase().includes("bypass") || r.userId === "PIN_BYPASS"))
+  );
+}
+
+function matchAuthLogsForName(entityName: string, logs: AuthLogRecord[]): AuthLogRecord[] {
+  const target = entityName.trim().toLowerCase();
+  if (target.length < 2) return [];
+  return logs.filter((r) => {
+    if (isBypassAuthRecord(r)) return false;
+    const uid = (r.userId || "").trim().toLowerCase();
+    return uid === target || uid.includes(target);
+  });
+}
+
+function detectSampleTypeLabel(name: string): string {
+  if (/sandal|\bsl\b/i.test(name)) return "Sandal";
+  if (/sepatu|\bsp\b/i.test(name)) return "Sepatu";
+  return "Umum";
+}
+
+function csvCell(v: unknown): string {
+  const s = v === undefined || v === null ? "" : String(v);
+  return `"${s.replace(/"/g, '""')}"`;
+}
+
+function formatNumCsv(v: unknown, digits = 3): string {
+  if (v === undefined || v === null || v === "") return "";
+  const n = typeof v === "number" ? v : parseFloat(String(v));
+  return Number.isFinite(n) ? n.toFixed(digits) : "";
+}
+
+function buildSampleExtractCsv(
+  entries: Array<{
+    kategori: "REGISTER" | "PENYUSUP";
+    slotLabel: string;
+    name: string;
+    regLog?: RegLogRecord;
+    auths: AuthLogRecord[];
+  }>
+): string {
+  let csv =
+    "No,Kategori,Slot_Grup,Nama_Profil,Tipe_Nama,Jenis_Log,Percobaan_Ke,Waktu,Skor_CIR,Status,Log_Likelihood,Mean_Gyro,StdDev_Gyro,Cadence,Periode,Hentakan,Jerk,Asym,Excursion,CF,AxisDom\r\n";
+  let rowNo = 1;
+
+  const appendRow = (
+    kategori: string,
+    slotLabel: string,
+    name: string,
+    jenisLog: string,
+    trialNo: string | number,
+    timestamp: string,
+    score: string,
+    status: string,
+    rawDetails?: string
+  ) => {
+    const parsed = parseRecordDetails(rawDetails);
+    const s = parsed.summary;
+    const last = parsed.steps.length > 0 ? parsed.steps[parsed.steps.length - 1] : null;
+    const g = parsed.gates;
+
+    const row = [
+      rowNo++,
+      csvCell(kategori),
+      csvCell(slotLabel),
+      csvCell(name),
+      csvCell(detectSampleTypeLabel(name)),
+      csvCell(jenisLog),
+      csvCell(trialNo),
+      csvCell(timestamp),
+      csvCell(score),
+      csvCell(status),
+      csvCell(formatNumCsv(s?.logLikelihood ?? last?.logLikelihood, 2)),
+      csvCell(formatNumCsv(s?.mean ?? last?.mean, 3)),
+      csvCell(formatNumCsv(s?.variance ?? last?.variance, 3)),
+      csvCell(formatNumCsv(s?.stdDev ?? last?.stdDev, 3)),
+      csvCell(formatNumCsv(s?.skewness ?? last?.skewness, 1)),
+      csvCell(formatNumCsv(s?.kurtosis ?? last?.kurtosis, 3)),
+      csvCell(formatNumCsv(g?.normJerk, 3)),
+      csvCell(formatNumCsv(g?.asym, 2)),
+      csvCell(formatNumCsv(g?.excursion, 1)),
+      csvCell(formatNumCsv(g?.crestFactor, 2)),
+      csvCell(formatNumCsv(g?.axisDominance, 2)),
+    ];
+    csv += row.join(",") + "\r\n";
+  };
+
+  for (const entry of entries) {
+    if (entry.regLog) {
+      appendRow(
+        entry.kategori,
+        entry.slotLabel,
+        entry.name,
+        "REGISTRASI",
+        0,
+        entry.regLog.timestamp,
+        "5/5",
+        entry.regLog.statusAkhir,
+        entry.regLog.details
+      );
+    }
+    entry.auths.forEach((a, idx) => {
+      appendRow(
+        entry.kategori,
+        entry.slotLabel,
+        entry.name,
+        "AUTENTIKASI",
+        idx + 1,
+        a.timestamp,
+        String(a.score ?? "—"),
+        a.status,
+        a.details
+      );
+    });
+  }
+
+  return csv;
+}
 
 interface LogSheetProps {
   open: boolean;
@@ -65,31 +209,58 @@ export function LogSheet({ open, onClose, isDevMode = false }: LogSheetProps) {
   const [regLogs, setRegLogs] = useState<RegLogRecord[]>([]);
   const [systemLogs, setSystemLogs] = useState<SystemLogRecord[]>([]);
   const [userProfiles, setUserProfiles] = useState<UserProfile[]>([]);
+  const [intruderSlots, setIntruderSlots] = useState<IntruderSlot[]>([]);
   const [isLoading, setIsLoading] = useState(false);
   const [isSyncingFlash, setIsSyncingFlash] = useState(false);
+  const [isExportingSS, setIsExportingSS] = useState(false);
 
   // State Checkbox Multi-selection
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
+
+  // State Mode Admin: Fokus riwayat auth per nama register / penyusup
+  const [focusedEntity, setFocusedEntity] = useState<FocusedEntity | null>(null);
+  const [entitySelectedIds, setEntitySelectedIds] = useState<string[]>([]);
+
+  // State Picker untuk menautkan log autentikasi ke slot Penyusup
+  const [assignPickerIntruder, setAssignPickerIntruder] = useState<IntruderSlot | null>(null);
+  const [assignSelectedIds, setAssignSelectedIds] = useState<string[]>([]);
 
   // State Detail Modal
   const [detailModalOpen, setDetailModalOpen] = useState(false);
   const [selectedRecord, setSelectedRecord] = useState<AuthLogRecord | RegLogRecord | null>(null);
   const [selectedType, setSelectedType] = useState<"autentikasi" | "registrasi">("autentikasi");
 
+  // Jika Mode Admin/Pengembang dimatikan, keluar dari sub-view admin
+  useEffect(() => {
+    if (!isDevMode) {
+      setFocusedEntity(null);
+      setEntitySelectedIds([]);
+      setAssignPickerIntruder(null);
+    }
+  }, [isDevMode]);
+
   // Fungsi memuat data dari SQLite
   const loadLogsFromSQLite = useCallback(async () => {
     setIsLoading(true);
     try {
       if (tab === "autentikasi") {
-        const data = await databaseService.getAuthLogs();
-        setAuthLogs(data);
-      } else if (tab === "registrasi") {
         const [data, profiles] = await Promise.all([
+          databaseService.getAuthLogs(),
+          databaseService.getUserProfiles(),
+        ]);
+        setAuthLogs(data);
+        setUserProfiles(profiles);
+      } else if (tab === "registrasi") {
+        const [data, profiles, auths, intruders] = await Promise.all([
           databaseService.getRegLogs(),
           databaseService.getUserProfiles(),
+          databaseService.getAuthLogs(),
+          databaseService.getIntruderSlots(),
         ]);
         setRegLogs(data);
         setUserProfiles(profiles);
+        setAuthLogs(auths);
+        setIntruderSlots(intruders);
       } else if (tab === "sistem") {
         const data = await databaseService.getSystemLogs();
         setSystemLogs(data);
@@ -136,6 +307,9 @@ export function LogSheet({ open, onClose, isDevMode = false }: LogSheetProps) {
   const handleTabChange = (newTab: TabType) => {
     setTab(newTab);
     setSelectedIds([]);
+    setFocusedEntity(null);
+    setEntitySelectedIds([]);
+    setAssignPickerIntruder(null);
   };
 
   // Checkbox Selection Helpers
@@ -184,6 +358,50 @@ export function LogSheet({ open, onClose, isDevMode = false }: LogSheetProps) {
       toast.success(`Label User ID diubah menjadi "${trimmed}"`);
     } catch (err) {
       console.error("Gagal update user id log:", err);
+      showAlert({
+        title: "Gagal Mengubah Label",
+        message: err instanceof Error ? err.message : String(err),
+        type: "error",
+      });
+    }
+  };
+
+  // Ganti / Rename User ID massal untuk beberapa log autentikasi terpilih
+  const handleBatchRenameAuthLogs = async () => {
+    if (tab !== "autentikasi" || selectedIds.length === 0) return;
+
+    const selectedRecords = authLogs.filter((r) => selectedIds.includes(r.id));
+    if (selectedRecords.length === 0) return;
+
+    const uniqueNames = Array.from(new Set(selectedRecords.map((r) => r.userId || "")));
+    const defaultValue = uniqueNames.length === 1 ? uniqueNames[0] : "";
+
+    const newName = await showPrompt({
+      title: `Ganti Nama (${selectedRecords.length} Log Terpilih)`,
+      message: `Masukkan label atau User ID baru untuk ${selectedRecords.length} log autentikasi terpilih sekaligus:\n\nContoh: "Budi - Sandal", "jalan biasa", "saku jaket"`,
+      defaultValue,
+      placeholder: "Masukkan nama / label baru",
+      confirmText: "Simpan Semua",
+    });
+    if (!newName || !newName.trim()) return;
+
+    const trimmed = newName.trim();
+    const targetIds = selectedRecords.map((r) => r.id);
+    try {
+      await databaseService.updateAuthLogsUserId(targetIds, trimmed);
+      const targetIdSet = new Set(targetIds);
+      setAuthLogs((prev) =>
+        prev.map((a) => (targetIdSet.has(a.id) ? { ...a, userId: trimmed } : a))
+      );
+      setSelectedIds([]);
+      addLog({
+        type: "system",
+        status: "Info",
+        message: `Label User ID untuk ${targetIds.length} log autentikasi diubah menjadi "${trimmed}".`,
+      });
+      toast.success(`${targetIds.length} log diubah menjadi "${trimmed}"`);
+    } catch (err) {
+      console.error("Gagal update massal user id log:", err);
       showAlert({
         title: "Gagal Mengubah Label",
         message: err instanceof Error ? err.message : String(err),
@@ -398,6 +616,154 @@ export function LogSheet({ open, onClose, isDevMode = false }: LogSheetProps) {
     setDetailModalOpen(true);
   };
 
+  // Batch SS Detail PNG dari tab Autentikasi (semua log non-bypass terpilih)
+  const selectedNonBypassAuthLogs = tab === "autentikasi"
+    ? authLogs.filter((r) => selectedIds.includes(r.id) && !isBypassAuthRecord(r))
+    : [];
+
+  const handleBatchScreenshotAuth = async (records: AuthLogRecord[]) => {
+    const validRecords = records.filter((r) => !isBypassAuthRecord(r));
+    if (validRecords.length === 0) {
+      toast.info("Pilih minimal 1 log autentikasi gait untuk di-SS");
+      return;
+    }
+    setIsExportingSS(true);
+    try {
+      const items = validRecords.map((r) => renderLogDetailToPng(r, "autentikasi", userProfiles));
+      await ExportService.exportMultipleImages(items);
+    } catch (err) {
+      console.error("Gagal batch screenshot detail:", err);
+      toast.error("Gagal membuat screenshot detail");
+    } finally {
+      setIsExportingSS(false);
+    }
+  };
+
+  // Ekstrak seluruh sampel Register (Slot 01-06) + 2 Slot Penyusup ke CSV terstruktur
+  const handleExtractAllSamples = async () => {
+    const entries: Parameters<typeof buildSampleExtractCsv>[0] = [];
+
+    [0, 1, 2, 3, 4, 5].forEach((slotIdx) => {
+      const profile = userProfiles.find((p) => p.slot === slotIdx);
+      const matchingLog = regLogs.find((r) => r.slotUser.includes(`Slot ${slotIdx + 1}`));
+      if (!profile && !matchingLog) return;
+      const userName = profile?.name || (matchingLog?.slotUser.match(/\((.*?)\)/)?.[1] ?? `User ${slotIdx + 1}`);
+      const regTime = matchingLog?.timestamp || profile?.registeredAt || "-";
+      const regLog: RegLogRecord = matchingLog || {
+        id: `flash_slot_${slotIdx}`,
+        timestamp: regTime,
+        slotUser: `Slot ${slotIdx + 1} (${userName})`,
+        totalJendela: 5,
+        statusAkhir: "SUCCESS",
+        message: `Profil Flash Hardware Aktif (${userName})`,
+        details: "",
+      };
+      entries.push({
+        kategori: "REGISTER",
+        slotLabel: `Slot 0${slotIdx + 1}`,
+        name: userName,
+        regLog,
+        auths: matchAuthLogsForName(userName, authLogs),
+      });
+    });
+
+    intruderSlots.forEach((slot) => {
+      const auths = matchAuthLogsForName(slot.name, authLogs);
+      if (auths.length > 0) {
+        entries.push({
+          kategori: "PENYUSUP",
+          slotLabel: `Penyusup 0${slot.id}`,
+          name: slot.name,
+          auths,
+        });
+      }
+    });
+
+    if (entries.length === 0) {
+      toast.info("Belum ada sampel register atau penyusup untuk diekstrak");
+      return;
+    }
+
+    const csv = buildSampleExtractCsv(entries);
+    const dateStr = new Date().toISOString().split("T")[0];
+    await ExportService.exportCSV(`smartkey_ekstrak_sampel_${dateStr}.csv`, csv);
+  };
+
+  // Rename slot penyusup (lokal SQLite)
+  const handleRenameIntruderSlot = async (slot: IntruderSlot) => {
+    const newName = await showPrompt({
+      title: `Ganti Nama Penyusup 0${slot.id}`,
+      message: `Masukkan nama atau label untuk Slot Penyusup 0${slot.id} (hanya disimpan lokal di Mode Admin, tidak masuk Flash RP2040):\nContoh: "Penyusup A (Sepatu)", "Jaket Budi"`,
+      defaultValue: slot.name,
+      placeholder: "Nama slot penyusup...",
+      confirmText: "Simpan Nama",
+    });
+    if (!newName || !newName.trim() || newName.trim() === slot.name) return;
+
+    const trimmed = newName.trim();
+    const updated = await databaseService.saveIntruderSlotName(slot.id, trimmed);
+    setIntruderSlots(updated);
+    if (focusedEntity?.kind === "intruder" && focusedEntity.id === slot.id) {
+      setFocusedEntity({ ...focusedEntity, name: trimmed });
+    }
+    toast.success(`Penyusup 0${slot.id} diubah menjadi "${trimmed}"`);
+  };
+
+  // Assign log autentikasi yang dipilih ke slot penyusup
+  const handleOpenAssignPicker = (slot: IntruderSlot) => {
+    setAssignPickerIntruder(slot);
+    setAssignSelectedIds([]);
+  };
+
+  const handleConfirmAssignToIntruder = async () => {
+    if (!assignPickerIntruder || assignSelectedIds.length === 0) return;
+    const targetName = assignPickerIntruder.name;
+    for (const logId of assignSelectedIds) {
+      await databaseService.updateAuthLogUserId(logId, targetName);
+    }
+    const refreshedAuths = await databaseService.getAuthLogs();
+    setAuthLogs(refreshedAuths);
+    toast.success(`${assignSelectedIds.length} log ditautkan ke "${targetName}"`);
+    setAssignPickerIntruder(null);
+    setAssignSelectedIds([]);
+  };
+
+  // Data fokus riwayat per nama register / penyusup
+  const focusedAuthLogs = focusedEntity ? matchAuthLogsForName(focusedEntity.name, authLogs) : [];
+  const focusedAllSelected =
+    focusedAuthLogs.length > 0 && focusedAuthLogs.every((r) => entitySelectedIds.includes(r.id));
+
+  const toggleEntitySelectAll = () => {
+    if (focusedAllSelected) {
+      setEntitySelectedIds([]);
+    } else {
+      setEntitySelectedIds(focusedAuthLogs.map((r) => r.id));
+    }
+  };
+
+  const toggleEntitySelect = (id: string) => {
+    setEntitySelectedIds((prev) => (prev.includes(id) ? prev.filter((i) => i !== id) : [...prev, id]));
+  };
+
+  const handleExtractFocusedEntity = async () => {
+    if (!focusedEntity) return;
+    const selected = entitySelectedIds.length > 0
+      ? focusedAuthLogs.filter((r) => entitySelectedIds.includes(r.id))
+      : focusedAuthLogs;
+    const csv = buildSampleExtractCsv([
+      {
+        kategori: focusedEntity.kind === "slot" ? "REGISTER" : "PENYUSUP",
+        slotLabel: focusedEntity.kind === "slot" ? `Slot 0${focusedEntity.id + 1}` : `Penyusup 0${focusedEntity.id}`,
+        name: focusedEntity.name,
+        regLog: focusedEntity.regLog,
+        auths: selected,
+      },
+    ]);
+    const safeName = focusedEntity.name.replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 24) || "sampel";
+    const dateStr = new Date().toISOString().split("T")[0];
+    await ExportService.exportCSV(`smartkey_sampel_${safeName}_${dateStr}.csv`, csv);
+  };
+
   return (
     <>
       <AnimatePresence>
@@ -533,6 +899,23 @@ export function LogSheet({ open, onClose, isDevMode = false }: LogSheetProps) {
                     <span>{isSomeSelected ? `Hapus (${selectedIds.length})` : "Hapus Semua"}</span>
                   </button>
 
+                  {tab === "autentikasi" && isSomeSelected && (
+                    <button
+                      onClick={handleBatchRenameAuthLogs}
+                      className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg border active:scale-95 text-[0.62rem] font-bold cursor-pointer transition-all shadow-xs"
+                      style={{
+                        background: "#EFF6FF",
+                        borderColor: "#BFDBFE",
+                        color: "#2563EB",
+                        fontFamily: MONO,
+                      }}
+                      title={`Ganti nama/label untuk ${selectedIds.length} log terpilih`}
+                    >
+                      <Pencil size={12} />
+                      <span>{`Ganti Nama (${selectedIds.length})`}</span>
+                    </button>
+                  )}
+
                   {isSomeSelected && (
                     <button
                       onClick={() => setSelectedIds([])}
@@ -544,23 +927,67 @@ export function LogSheet({ open, onClose, isDevMode = false }: LogSheetProps) {
                   )}
                 </div>
 
-                {tab !== "sistem" && (
-                  <button
-                    onClick={downloadCSV}
-                    disabled={currentLogs.length === 0}
-                    className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg transition-all active:scale-95 cursor-pointer shadow-xs"
-                    style={{
-                      background: "#F8FAFC",
-                      border: "1px solid #CBD5E1",
-                      opacity: currentLogs.length === 0 ? 0.5 : 1,
-                      cursor: currentLogs.length === 0 ? "not-allowed" : "pointer",
-                    }}
-                  >
-                    <Download size={12} style={{ color: "#475569" }} />
-                    <span style={{ color: "#475569", fontFamily: MONO, fontSize: "0.62rem", fontWeight: 700 }}>
-                      {isSomeSelected ? `Unduh Terpilih (${selectedIds.length})` : "Unduh CSV"}
-                    </span>
-                  </button>
+                {tab !== "sistem" && !(tab === "registrasi" && focusedEntity) && (
+                  <div className="flex items-center gap-1.5 flex-wrap justify-end">
+                    {tab === "autentikasi" && isDevMode && (
+                      <button
+                        onClick={() => handleBatchScreenshotAuth(selectedNonBypassAuthLogs)}
+                        disabled={selectedNonBypassAuthLogs.length === 0 || isExportingSS}
+                        className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg transition-all active:scale-95 shadow-xs border"
+                        style={{
+                          background: selectedNonBypassAuthLogs.length > 0 ? "#ECFDF5" : "#F8FAFC",
+                          borderColor: selectedNonBypassAuthLogs.length > 0 ? "#A7F3D0" : "#CBD5E1",
+                          color: selectedNonBypassAuthLogs.length > 0 ? "#047857" : "#94A3B8",
+                          opacity: selectedNonBypassAuthLogs.length === 0 || isExportingSS ? 0.55 : 1,
+                          cursor: selectedNonBypassAuthLogs.length === 0 || isExportingSS ? "not-allowed" : "pointer",
+                        }}
+                        title={
+                          selectedNonBypassAuthLogs.length > 0
+                            ? `Ambil screenshot PNG untuk ${selectedNonBypassAuthLogs.length} log terpilih`
+                            : "Centang minimal 1 log autentikasi untuk SS Detail"
+                        }
+                      >
+                        <Camera size={12} />
+                        <span style={{ fontFamily: MONO, fontSize: "0.62rem", fontWeight: 700 }}>
+                          {isExportingSS
+                            ? "Merender..."
+                            : selectedNonBypassAuthLogs.length > 0
+                            ? `SS Detail (${selectedNonBypassAuthLogs.length})`
+                            : "SS Detail"}
+                        </span>
+                      </button>
+                    )}
+
+                    {tab === "registrasi" && isDevMode && (
+                      <button
+                        onClick={handleExtractAllSamples}
+                        className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg transition-all active:scale-95 cursor-pointer shadow-xs border bg-emerald-50 border-emerald-200 text-emerald-700 hover:bg-emerald-100"
+                        title="Ekstrak seluruh sampel register (Sepatu/Sandal) + 2 Slot Penyusup beserta riwayat autentikasinya ke CSV"
+                      >
+                        <FileSpreadsheet size={12} />
+                        <span style={{ fontFamily: MONO, fontSize: "0.62rem", fontWeight: 700 }}>
+                          Ekstrak Sampel
+                        </span>
+                      </button>
+                    )}
+
+                    <button
+                      onClick={downloadCSV}
+                      disabled={currentLogs.length === 0}
+                      className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg transition-all active:scale-95 cursor-pointer shadow-xs"
+                      style={{
+                        background: "#F8FAFC",
+                        border: "1px solid #CBD5E1",
+                        opacity: currentLogs.length === 0 ? 0.5 : 1,
+                        cursor: currentLogs.length === 0 ? "not-allowed" : "pointer",
+                      }}
+                    >
+                      <Download size={12} style={{ color: "#475569" }} />
+                      <span style={{ color: "#475569", fontFamily: MONO, fontSize: "0.62rem", fontWeight: 700 }}>
+                        {isSomeSelected ? `Unduh Terpilih (${selectedIds.length})` : "Unduh CSV"}
+                      </span>
+                    </button>
+                  </div>
                 )}
               </div>
 
@@ -675,8 +1102,191 @@ export function LogSheet({ open, onClose, isDevMode = false }: LogSheetProps) {
                     </table>
                   )}
 
-                  {/* 2. TAB REGISTRASI (Satu Tampilan Tunggal Terpadu dengan Flash Hardware) */}
+                  {/* 2. TAB REGISTRASI (Satu Tampilan Tunggal Terpadu dengan Flash Hardware + Mode Admin) */}
                   {tab === "registrasi" && (
+                    focusedEntity && isDevMode ? (
+                      <div className="flex flex-col p-4 gap-3">
+                        {/* Top Bar Sub-View Riwayat Autentikasi per Nama */}
+                        <div className="p-3 rounded-xl bg-slate-50 border border-slate-200 flex flex-col gap-2.5">
+                          <div className="flex items-center justify-between gap-2 flex-wrap">
+                            <div className="flex items-center gap-2 min-w-0">
+                              <button
+                                onClick={() => {
+                                  setFocusedEntity(null);
+                                  setEntitySelectedIds([]);
+                                }}
+                                className="px-2.5 py-1.5 rounded-lg bg-white border border-slate-200 hover:bg-slate-100 text-slate-700 flex items-center gap-1 text-[0.62rem] font-bold cursor-pointer active:scale-95"
+                                style={{ fontFamily: MONO }}
+                              >
+                                <ArrowLeft size={12} />
+                                <span>Kembali</span>
+                              </button>
+                              <span
+                                className="px-2 py-0.5 rounded text-[0.58rem] font-bold"
+                                style={{
+                                  background: focusedEntity.kind === "slot" ? "#EFF6FF" : "#FEF3C7",
+                                  color: focusedEntity.kind === "slot" ? "#2563EB" : "#B45309",
+                                  fontFamily: MONO,
+                                }}
+                              >
+                                {focusedEntity.kind === "slot" ? `SLOT 0${focusedEntity.id + 1}` : `PENYUSUP 0${focusedEntity.id}`}
+                              </span>
+                              <p className="truncate font-bold text-slate-900" style={{ fontFamily: SANS, fontSize: "0.88rem" }}>
+                                {focusedEntity.name}
+                              </p>
+                              <span
+                                className="px-1.5 py-0.5 rounded text-[0.55rem] font-bold bg-slate-200/70 text-slate-700"
+                                style={{ fontFamily: MONO }}
+                              >
+                                {detectSampleTypeLabel(focusedEntity.name)}
+                              </span>
+                            </div>
+                            <span style={{ color: "#64748B", fontFamily: MONO, fontSize: "0.6rem" }}>
+                              {focusedAuthLogs.length} Riwayat Autentikasi
+                            </span>
+                          </div>
+
+                          <div className="flex items-center gap-2 flex-wrap">
+                            {focusedEntity.kind === "slot" && focusedEntity.regLog && (
+                              <button
+                                onClick={() => openDetail(focusedEntity.regLog!, "registrasi")}
+                                className="px-2.5 py-1.5 rounded-lg text-[0.6rem] font-bold text-emerald-700 bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 flex items-center gap-1 cursor-pointer active:scale-95"
+                                style={{ fontFamily: MONO }}
+                              >
+                                <Eye size={11} />
+                                <span>Detail Reg</span>
+                              </button>
+                            )}
+                            {focusedEntity.kind === "intruder" && (
+                              <button
+                                onClick={() => {
+                                  const slotObj = intruderSlots.find((s) => s.id === focusedEntity.id);
+                                  if (slotObj) handleOpenAssignPicker(slotObj);
+                                }}
+                                className="px-2.5 py-1.5 rounded-lg text-[0.6rem] font-bold text-amber-800 bg-amber-50 hover:bg-amber-100 border border-amber-200 flex items-center gap-1 cursor-pointer active:scale-95"
+                                style={{ fontFamily: MONO }}
+                              >
+                                <Plus size={11} />
+                                <span>Ambil Log Auth</span>
+                              </button>
+                            )}
+                            <button
+                              onClick={handleExtractFocusedEntity}
+                              className="px-2.5 py-1.5 rounded-lg text-[0.6rem] font-bold text-blue-700 bg-blue-50 hover:bg-blue-100 border border-blue-200 flex items-center gap-1 cursor-pointer active:scale-95"
+                              style={{ fontFamily: MONO }}
+                            >
+                              <FileSpreadsheet size={11} />
+                              <span>{entitySelectedIds.length > 0 ? `Ekstrak CSV (${entitySelectedIds.length})` : "Ekstrak CSV"}</span>
+                            </button>
+                            <button
+                              onClick={() => {
+                                const targets = entitySelectedIds.length > 0
+                                  ? focusedAuthLogs.filter((r) => entitySelectedIds.includes(r.id))
+                                  : focusedAuthLogs;
+                                handleBatchScreenshotAuth(targets);
+                              }}
+                              disabled={focusedAuthLogs.length === 0 || isExportingSS}
+                              className="px-2.5 py-1.5 rounded-lg text-[0.6rem] font-bold text-emerald-800 bg-emerald-50 hover:bg-emerald-100 border border-emerald-300 flex items-center gap-1 cursor-pointer active:scale-95 disabled:opacity-40 disabled:cursor-not-allowed"
+                              style={{ fontFamily: MONO }}
+                            >
+                              <Camera size={11} />
+                              <span>
+                                {isExportingSS
+                                  ? "Merender..."
+                                  : entitySelectedIds.length > 0
+                                  ? `SS Terpilih (${entitySelectedIds.length})`
+                                  : `SS Semua (${focusedAuthLogs.length})`}
+                              </span>
+                            </button>
+                          </div>
+                        </div>
+
+                        {/* Tabel Riwayat Autentikasi untuk Nama Terpilih */}
+                        <div className="rounded-xl border border-slate-200 overflow-hidden bg-white">
+                          <table className="w-full text-left" style={{ fontFamily: MONO, borderCollapse: "collapse" }}>
+                            <thead style={{ background: "#F8FAFC", borderBottom: "1px solid #E2E8F0" }}>
+                              <tr>
+                                <th className="px-3 py-2 w-8">
+                                  <input
+                                    type="checkbox"
+                                    checked={focusedAllSelected}
+                                    onChange={toggleEntitySelectAll}
+                                    className="rounded cursor-pointer accent-blue-600 w-3.5 h-3.5"
+                                    title={focusedAllSelected ? "Batal pilih semua" : "Pilih semua"}
+                                  />
+                                </th>
+                                {["#", "Waktu", "Label", "Skor", "Status", "Aksi"].map((h) => (
+                                  <th key={h} className="px-2.5 py-2 text-[0.55rem] font-semibold text-slate-500 uppercase">
+                                    {h}
+                                  </th>
+                                ))}
+                              </tr>
+                            </thead>
+                            <tbody>
+                              {focusedAuthLogs.map((r, idx) => {
+                                const checked = entitySelectedIds.includes(r.id);
+                                return (
+                                  <tr
+                                    key={r.id || idx}
+                                    className={`transition-colors ${checked ? "bg-emerald-50/50" : "hover:bg-slate-50"}`}
+                                    style={{ borderBottom: "1px solid #F1F5F9" }}
+                                  >
+                                    <td className="px-3 py-2 w-8">
+                                      <input
+                                        type="checkbox"
+                                        checked={checked}
+                                        onChange={() => toggleEntitySelect(r.id)}
+                                        className="rounded cursor-pointer accent-emerald-600 w-3.5 h-3.5"
+                                      />
+                                    </td>
+                                    <td className="px-2.5 py-2 text-[0.6rem] text-slate-400">
+                                      {(idx + 1).toString().padStart(2, "0")}
+                                    </td>
+                                    <td className="px-2.5 py-2">{renderTimestamp(r.timestamp)}</td>
+                                    <td className="px-2.5 py-2 text-[0.6rem] font-semibold text-slate-800 max-w-[110px] truncate">
+                                      {r.userId}
+                                    </td>
+                                    <td className="px-2.5 py-2 text-[0.62rem] font-bold text-blue-600">
+                                      {r.score !== undefined && r.score !== null ? (String(r.score).endsWith("%") ? r.score : `${r.score}%`) : "—"}
+                                    </td>
+                                    <td className="px-2.5 py-2">
+                                      <span
+                                        className="px-1.5 py-0.5 rounded text-[0.55rem] font-bold"
+                                        style={{
+                                          background: r.status === "SUCCESS" ? "#F0FDF4" : "#FEF2F2",
+                                          color: r.status === "SUCCESS" ? "#16A34A" : "#DC2626",
+                                          border: `1px solid ${r.status === "SUCCESS" ? "#BBF7D0" : "#FECACA"}`,
+                                        }}
+                                      >
+                                        {r.status}
+                                      </span>
+                                    </td>
+                                    <td className="px-2.5 py-2">
+                                      <button
+                                        onClick={() => openDetail(r, "autentikasi")}
+                                        className="px-2 py-1 rounded-lg flex items-center gap-1 text-[0.58rem] font-bold text-blue-600 bg-blue-50 hover:bg-blue-100 border border-blue-200 cursor-pointer active:scale-95"
+                                      >
+                                        <Eye size={11} />
+                                        <span>Detail</span>
+                                      </button>
+                                    </td>
+                                  </tr>
+                                );
+                              })}
+                              {focusedAuthLogs.length === 0 && (
+                                <tr>
+                                  <td colSpan={7} className="px-4 py-8 text-center text-slate-400 text-[0.65rem]">
+                                    {focusedEntity.kind === "intruder"
+                                      ? `Belum ada riwayat autentikasi untuk "${focusedEntity.name}". Gunakan "+ Ambil Log Auth" untuk menautkan log uji.`
+                                      : `Belum ada riwayat autentikasi yang cocok dengan nama "${focusedEntity.name}".`}
+                                  </td>
+                                </tr>
+                              )}
+                            </tbody>
+                          </table>
+                        </div>
+                      </div>
+                    ) : (
                     <div className="flex flex-col p-4 gap-3">
                       {/* Header Status Memori Flash Hardware RP2040 */}
                       <div className="flex items-center justify-between p-3 rounded-xl bg-slate-50 border border-slate-200">
@@ -722,6 +1332,7 @@ export function LogSheet({ open, onClose, isDevMode = false }: LogSheetProps) {
                           const regTime = matchingLog?.timestamp || profile?.registeredAt || "-";
                           const totalJendela = matchingLog?.totalJendela ?? 5;
                           const statusAkhir = matchingLog?.statusAkhir ?? "SUCCESS";
+                          const matchedAuths = isFilled ? matchAuthLogsForName(userName, authLogs) : [];
 
                           const logToView: RegLogRecord = matchingLog || {
                             id: `flash_slot_${slotIdx}`,
@@ -756,6 +1367,14 @@ export function LogSheet({ open, onClose, isDevMode = false }: LogSheetProps) {
                                     >
                                       SLOT 0{slotIdx + 1}
                                     </span>
+                                    {isDevMode && isFilled && (
+                                      <span
+                                        className="px-2 py-0.5 rounded text-[0.55rem] font-bold bg-indigo-50 text-indigo-700 border border-indigo-200"
+                                        style={{ fontFamily: MONO }}
+                                      >
+                                        Auth: {matchedAuths.length}
+                                      </span>
+                                    )}
                                   </div>
                                   <span
                                     className="px-2 py-0.5 rounded-full text-[0.55rem] font-bold"
@@ -772,17 +1391,37 @@ export function LogSheet({ open, onClose, isDevMode = false }: LogSheetProps) {
 
                                 <div className="my-1.5 flex items-center justify-between">
                                   <div className="flex items-center gap-1.5 min-w-0">
-                                    <p
-                                      className="truncate"
-                                      style={{
-                                        color: isFilled ? "#0F172A" : "#94A3B8",
-                                        fontFamily: SANS,
-                                        fontWeight: 700,
-                                        fontSize: "0.95rem",
-                                      }}
-                                    >
-                                      {isFilled ? userName : "— Slot Belum Terisi —"}
-                                    </p>
+                                    {isDevMode && isFilled ? (
+                                      <button
+                                        type="button"
+                                        onClick={() => {
+                                          setEntitySelectedIds([]);
+                                          setFocusedEntity({ kind: "slot", id: slotIdx, name: userName, regLog: logToView });
+                                        }}
+                                        className="truncate text-left hover:text-blue-700 hover:underline cursor-pointer"
+                                        style={{
+                                          color: "#0F172A",
+                                          fontFamily: SANS,
+                                          fontWeight: 700,
+                                          fontSize: "0.95rem",
+                                        }}
+                                        title={`Lihat ${matchedAuths.length} riwayat autentikasi untuk ${userName}`}
+                                      >
+                                        {userName}
+                                      </button>
+                                    ) : (
+                                      <p
+                                        className="truncate"
+                                        style={{
+                                          color: isFilled ? "#0F172A" : "#94A3B8",
+                                          fontFamily: SANS,
+                                          fontWeight: 700,
+                                          fontSize: "0.95rem",
+                                        }}
+                                      >
+                                        {isFilled ? userName : "— Slot Belum Terisi —"}
+                                      </p>
+                                    )}
                                     {isFilled && (
                                       <button
                                         onClick={() => handleRenameSlotDirect(slotIdx, userName)}
@@ -796,7 +1435,9 @@ export function LogSheet({ open, onClose, isDevMode = false }: LogSheetProps) {
                                 </div>
                                 <p style={{ color: "#64748B", fontFamily: MONO, fontSize: "0.6rem", marginTop: 2 }}>
                                   {isFilled
-                                    ? `Model GHMM Biometrik Aktif di Chip RP2040`
+                                    ? isDevMode
+                                      ? `Klik nama untuk lihat ${matchedAuths.length} riwayat autentikasi (${detectSampleTypeLabel(userName)})`
+                                      : `Model GHMM Biometrik Aktif di Chip RP2040`
                                     : "Siap digunakan untuk pendaftaran pengguna baru"}
                                 </p>
 
@@ -824,9 +1465,9 @@ export function LogSheet({ open, onClose, isDevMode = false }: LogSheetProps) {
                                 )}
                               </div>
 
-                              {/* Aksi Bar: Detail, Rename & Hapus */}
+                              {/* Aksi Bar: Detail, Auth, Rename & Hapus */}
                               {isFilled && (
-                                <div className="mt-3.5 pt-2.5 border-t border-slate-100 flex items-center justify-between gap-2">
+                                <div className="mt-3.5 pt-2.5 border-t border-slate-100 flex items-center justify-between gap-1.5 flex-wrap">
                                   <button
                                     onClick={() => isDevMode && openDetail(logToView, "registrasi")}
                                     disabled={!isDevMode}
@@ -841,6 +1482,20 @@ export function LogSheet({ open, onClose, isDevMode = false }: LogSheetProps) {
                                     <Eye size={12} />
                                     <span>Rincian</span>
                                   </button>
+
+                                  {isDevMode && (
+                                    <button
+                                      onClick={() => {
+                                        setEntitySelectedIds([]);
+                                        setFocusedEntity({ kind: "slot", id: slotIdx, name: userName, regLog: logToView });
+                                      }}
+                                      className="py-1.5 px-2.5 rounded-xl flex items-center justify-center gap-1 text-[0.62rem] font-bold text-indigo-700 bg-indigo-50 hover:bg-indigo-100 border border-indigo-200 transition-all active:scale-95 cursor-pointer shadow-2xs"
+                                      style={{ fontFamily: MONO }}
+                                      title={`Lihat & SS riwayat autentikasi untuk ${userName}`}
+                                    >
+                                      <span>Auth ({matchedAuths.length})</span>
+                                    </button>
+                                  )}
 
                                   <button
                                     onClick={() => handleRenameSlotDirect(slotIdx, userName)}
@@ -867,7 +1522,114 @@ export function LogSheet({ open, onClose, isDevMode = false }: LogSheetProps) {
                           );
                         })}
                       </div>
+
+                      {/* 2 Slot Tambahan Penyusup (Khusus Mode Admin · Lokal SQLite) */}
+                      {isDevMode && (
+                        <div className="mt-2 pt-3 border-t border-slate-200 flex flex-col gap-2.5">
+                          <div className="flex items-center justify-between p-3 rounded-xl bg-amber-50/70 border border-amber-200">
+                            <div className="flex items-center gap-2.5">
+                              <div className="w-8 h-8 rounded-lg flex items-center justify-center bg-amber-100 text-amber-700 border border-amber-300">
+                                <UserX size={16} />
+                              </div>
+                              <div>
+                                <p style={{ color: "#78350F", fontFamily: SANS, fontWeight: 700, fontSize: "0.8rem" }}>
+                                  Slot Uji Penyusup (2 Slot · Mode Admin)
+                                </p>
+                                <p style={{ color: "#92400E", fontFamily: MONO, fontSize: "0.58rem" }}>
+                                  Hanya disimpan di SQLite lokal aplikasi · Tidak masuk ke Flash RP2040
+                                </p>
+                              </div>
+                            </div>
+                          </div>
+
+                          <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                            {intruderSlots.map((slot) => {
+                              const matchedAuths = matchAuthLogsForName(slot.name, authLogs);
+                              return (
+                                <div
+                                  key={slot.id}
+                                  className="rounded-2xl border border-amber-200 bg-white p-4 flex flex-col justify-between shadow-2xs"
+                                >
+                                  <div>
+                                    <div className="flex items-center justify-between mb-2">
+                                      <div className="flex items-center gap-1.5">
+                                        <span
+                                          className="px-2 py-0.5 rounded text-[0.6rem] font-bold bg-amber-100 text-amber-800"
+                                          style={{ fontFamily: MONO }}
+                                        >
+                                          PENYUSUP 0{slot.id}
+                                        </span>
+                                        <span
+                                          className="px-2 py-0.5 rounded text-[0.55rem] font-bold bg-indigo-50 text-indigo-700 border border-indigo-200"
+                                          style={{ fontFamily: MONO }}
+                                        >
+                                          Auth: {matchedAuths.length}
+                                        </span>
+                                      </div>
+                                      <span
+                                        className="px-2 py-0.5 rounded-full text-[0.52rem] font-bold bg-slate-100 text-slate-600 border border-slate-200"
+                                        style={{ fontFamily: MONO }}
+                                      >
+                                        LOKAL SQLITE
+                                      </span>
+                                    </div>
+
+                                    <div className="my-1.5 flex items-center gap-1.5 min-w-0">
+                                      <button
+                                        type="button"
+                                        onClick={() => {
+                                          setEntitySelectedIds([]);
+                                          setFocusedEntity({ kind: "intruder", id: slot.id, name: slot.name });
+                                        }}
+                                        className="truncate text-left hover:text-amber-700 hover:underline cursor-pointer"
+                                        style={{ color: "#0F172A", fontFamily: SANS, fontWeight: 700, fontSize: "0.95rem" }}
+                                        title={`Lihat ${matchedAuths.length} riwayat autentikasi untuk ${slot.name}`}
+                                      >
+                                        {slot.name}
+                                      </button>
+                                      <button
+                                        onClick={() => handleRenameIntruderSlot(slot)}
+                                        className="p-1 rounded-md text-slate-400 hover:text-amber-700 hover:bg-amber-50 transition-all cursor-pointer active:scale-90"
+                                        title={`Ganti nama Penyusup 0${slot.id}`}
+                                      >
+                                        <Pencil size={13} />
+                                      </button>
+                                    </div>
+                                    <p style={{ color: "#64748B", fontFamily: MONO, fontSize: "0.58rem" }}>
+                                      Klik nama atau "Riwayat Auth" untuk melihat, ekstrak CSV, & SS detail
+                                    </p>
+                                  </div>
+
+                                  <div className="mt-3 pt-2.5 border-t border-slate-100 flex items-center gap-2">
+                                    <button
+                                      onClick={() => {
+                                        setEntitySelectedIds([]);
+                                        setFocusedEntity({ kind: "intruder", id: slot.id, name: slot.name });
+                                      }}
+                                      className="flex-1 py-1.5 px-2.5 rounded-xl flex items-center justify-center gap-1 text-[0.62rem] font-bold text-indigo-700 bg-indigo-50 hover:bg-indigo-100 border border-indigo-200 transition-all active:scale-95 cursor-pointer"
+                                      style={{ fontFamily: MONO }}
+                                    >
+                                      <Eye size={12} />
+                                      <span>Riwayat Auth ({matchedAuths.length})</span>
+                                    </button>
+                                    <button
+                                      onClick={() => handleOpenAssignPicker(slot)}
+                                      className="py-1.5 px-2.5 rounded-xl flex items-center justify-center gap-1 text-[0.62rem] font-bold text-amber-800 bg-amber-50 hover:bg-amber-100 border border-amber-200 transition-all active:scale-95 cursor-pointer"
+                                      style={{ fontFamily: MONO }}
+                                      title="Pilih log autentikasi dari riwayat untuk ditautkan ke slot penyusup ini"
+                                    >
+                                      <Plus size={12} />
+                                      <span>Ambil Log</span>
+                                    </button>
+                                  </div>
+                                </div>
+                              );
+                            })}
+                          </div>
+                        </div>
+                      )}
                     </div>
+                    )
                   )}
 
                   {/* 3. TAB SISTEM */}
@@ -952,10 +1714,113 @@ export function LogSheet({ open, onClose, isDevMode = false }: LogSheetProps) {
         )}
       </AnimatePresence>
 
+      {/* Picker Menautkan Log Autentikasi ke Slot Penyusup */}
+      {assignPickerIntruder && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4">
+          <div
+            className="fixed inset-0 bg-slate-900/50 backdrop-blur-xs"
+            onClick={() => setAssignPickerIntruder(null)}
+          />
+          <div className="relative z-10 w-full max-w-lg max-h-[80dvh] bg-white rounded-2xl border border-slate-200 shadow-2xl flex flex-col overflow-hidden">
+            <div className="px-4 py-3 border-b border-slate-100 flex items-center justify-between bg-amber-50/70">
+              <div>
+                <p className="font-bold text-slate-900 text-sm" style={{ fontFamily: SANS }}>
+                  Tautkan Log Autentikasi ke "{assignPickerIntruder.name}"
+                </p>
+                <p className="text-[0.6rem] text-amber-800" style={{ fontFamily: MONO }}>
+                  Centang percobaan uji penyusup dari riwayat autentikasi
+                </p>
+              </div>
+              <button
+                onClick={() => setAssignPickerIntruder(null)}
+                className="w-7 h-7 rounded-full flex items-center justify-center bg-white border border-slate-200 text-slate-500 cursor-pointer"
+              >
+                <X size={14} />
+              </button>
+            </div>
+
+            <div className="flex-1 overflow-y-auto divide-y divide-slate-100">
+              {authLogs.filter((r) => !isBypassAuthRecord(r)).map((r) => {
+                const checked = assignSelectedIds.includes(r.id);
+                return (
+                  <label
+                    key={r.id}
+                    className={`px-4 py-2.5 flex items-center justify-between gap-3 cursor-pointer ${
+                      checked ? "bg-amber-50/60" : "hover:bg-slate-50"
+                    }`}
+                  >
+                    <div className="flex items-center gap-2.5 min-w-0">
+                      <input
+                        type="checkbox"
+                        checked={checked}
+                        onChange={() =>
+                          setAssignSelectedIds((prev) =>
+                            prev.includes(r.id) ? prev.filter((x) => x !== r.id) : [...prev, r.id]
+                          )
+                        }
+                        className="rounded accent-amber-600 w-3.5 h-3.5 shrink-0"
+                      />
+                      <div className="min-w-0">
+                        <p className="text-xs font-bold text-slate-800 truncate" style={{ fontFamily: SANS }}>
+                          {r.userId}
+                        </p>
+                        <p className="text-[0.58rem] text-slate-400" style={{ fontFamily: MONO }}>
+                          {r.timestamp}
+                        </p>
+                      </div>
+                    </div>
+                    <div className="flex items-center gap-2 shrink-0" style={{ fontFamily: MONO }}>
+                      <span className="text-xs font-bold text-blue-600">
+                        {String(r.score ?? "—").endsWith("%") ? r.score : `${r.score}%`}
+                      </span>
+                      <span
+                        className="px-1.5 py-0.5 rounded text-[0.55rem] font-bold"
+                        style={{
+                          background: r.status === "SUCCESS" ? "#F0FDF4" : "#FEF2F2",
+                          color: r.status === "SUCCESS" ? "#16A34A" : "#DC2626",
+                        }}
+                      >
+                        {r.status}
+                      </span>
+                    </div>
+                  </label>
+                );
+              })}
+              {authLogs.filter((r) => !isBypassAuthRecord(r)).length === 0 && (
+                <p className="p-6 text-center text-xs text-slate-400" style={{ fontFamily: MONO }}>
+                  Belum ada log autentikasi yang dapat ditautkan.
+                </p>
+              )}
+            </div>
+
+            <div className="px-4 py-3 border-t border-slate-100 bg-slate-50 flex items-center justify-end gap-2">
+              <button
+                onClick={() => setAssignPickerIntruder(null)}
+                className="px-3 py-1.5 rounded-lg text-xs font-semibold text-slate-600 bg-white border border-slate-200 cursor-pointer"
+                style={{ fontFamily: MONO }}
+              >
+                Batal
+              </button>
+              <button
+                onClick={handleConfirmAssignToIntruder}
+                disabled={assignSelectedIds.length === 0}
+                className="px-3.5 py-1.5 rounded-lg text-xs font-bold text-white bg-amber-600 hover:bg-amber-700 disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"
+                style={{ fontFamily: MONO }}
+              >
+                Tautkan ({assignSelectedIds.length})
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* Modal Detail Rincian Sesi */}
       <LogDetailModal
         open={detailModalOpen}
-        onClose={() => setDetailModalOpen(false)}
+        onClose={() => {
+          setDetailModalOpen(false);
+          loadLogsFromSQLite();
+        }}
         record={selectedRecord}
         type={selectedType}
       />

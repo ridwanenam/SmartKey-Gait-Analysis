@@ -98,7 +98,7 @@ export function GaitComparisonModal({ open, onClose }: GaitComparisonModalProps)
       const [profiles, regLogs, auths] = await Promise.all([
         databaseService.getUserProfiles(),
         databaseService.getRegLogs(100),
-        databaseService.getAuthLogs(100),
+        databaseService.getAuthLogs(500),
       ]);
 
       // Filter ketat Base Slots: Hanya slot yang benar-benar aktif/terdaftar
