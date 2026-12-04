@@ -26,11 +26,13 @@ import {
   HardDrive,
   Smartphone,
   Pencil,
+  Camera,
 } from "lucide-react";
 import { AuthLogRecord, RegLogRecord, databaseService, UserProfile } from "../services/databaseService";
 import { useDialog } from "../context/CustomDialogContext";
 import type { KalmanComparisonData } from "../context/BLEContext";
 import { ExportService } from "../services/exportService";
+import { renderLogDetailToPng } from "../services/logScreenshotService";
 
 interface LogDetailModalProps {
   open: boolean;
@@ -761,6 +763,17 @@ export function LogDetailModal({ open, onClose, record, type }: LogDetailModalPr
 
     const filename = `detail_${type}_${record.id.replace(/[^a-zA-Z0-9_]/g, "")}.csv`;
     await ExportService.exportCSV(filename, csv);
+  };
+
+  const handleExportDetailPNG = async () => {
+    try {
+      const targetRec = isAuth && authRec ? { ...authRec, userId: currentAuthUser || authRec.userId } : record;
+      const { filename, base64DataUrl } = renderLogDetailToPng(targetRec, type, liveProfiles);
+      await ExportService.exportImage(filename, base64DataUrl);
+    } catch (err) {
+      console.error("Gagal membuat screenshot detail PNG:", err);
+      toast.error("Gagal membuat screenshot detail");
+    }
   };
 
   return (
@@ -1495,21 +1508,32 @@ export function LogDetailModal({ open, onClose, record, type }: LogDetailModalPr
         </div>
 
             {/* Footer Modal */}
-            <div className="px-5 py-3 border-t border-slate-100 flex items-center justify-between bg-slate-50/80">
+            <div className="px-5 py-3 border-t border-slate-100 flex items-center justify-between gap-2 bg-slate-50/80">
               {isSyncedFromFlash ? (
                 <span className="text-[0.6rem] text-slate-400 font-mono italic">
                   Data CSV riwayat mentah tersimpan di perangkat perekam
                 </span>
               ) : (
-                <button
-                  onClick={handleExportDetailCSV}
-                  className="flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-blue-600 bg-blue-50 hover:bg-blue-100 border border-blue-200 font-bold transition-all active:scale-95 cursor-pointer text-xs shadow-xs"
-                  style={{ fontFamily: MONO }}
-                  title="Unduh file CSV komprehensif dari rincian telemetri dan titik gelombang"
-                >
-                  <Download size={13} />
-                  <span>Unduh CSV Rincian</span>
-                </button>
+                <div className="flex items-center gap-2 flex-wrap">
+                  <button
+                    onClick={handleExportDetailCSV}
+                    className="flex items-center gap-1.5 px-3 py-2 rounded-xl text-blue-600 bg-blue-50 hover:bg-blue-100 border border-blue-200 font-bold transition-all active:scale-95 cursor-pointer text-xs shadow-xs"
+                    style={{ fontFamily: MONO }}
+                    title="Unduh file CSV komprehensif dari rincian telemetri dan titik gelombang"
+                  >
+                    <Download size={13} />
+                    <span>Unduh CSV Rincian</span>
+                  </button>
+                  <button
+                    onClick={handleExportDetailPNG}
+                    className="flex items-center gap-1.5 px-3 py-2 rounded-xl text-emerald-700 bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 font-bold transition-all active:scale-95 cursor-pointer text-xs shadow-xs"
+                    style={{ fontFamily: MONO }}
+                    title="Ambil screenshot laporan detail (PNG HD)"
+                  >
+                    <Camera size={13} />
+                    <span>SS Detail (PNG)</span>
+                  </button>
+                </div>
               )}
 
               <button

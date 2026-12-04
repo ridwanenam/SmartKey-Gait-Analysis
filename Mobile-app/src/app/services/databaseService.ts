@@ -59,6 +59,12 @@ export interface UserProfile {
   registeredAt: string;
 }
 
+export interface IntruderSlot {
+  id: number; // 1 atau 2 (khusus Mode Admin, hanya di SQLite lokal, tidak ke Flash RP2040)
+  name: string;
+  updatedAt: string;
+}
+
 const DB_NAME = 'smart_gait_lock_db';
 
 class DatabaseService {
@@ -226,7 +232,7 @@ class DatabaseService {
     } else {
       const logs: AuthLogRecord[] = JSON.parse(localStorage.getItem('sqlite_log_autentikasi') || '[]');
       logs.unshift(newLog);
-      localStorage.setItem('sqlite_log_autentikasi', JSON.stringify(logs.slice(0, 100)));
+      localStorage.setItem('sqlite_log_autentikasi', JSON.stringify(logs.slice(0, 500)));
     }
 
     return newLog;
@@ -269,7 +275,34 @@ class DatabaseService {
     }
   }
 
-  public async getAuthLogs(limit = 100): Promise<AuthLogRecord[]> {
+  public async updateAuthLogsUserId(ids: string[], newUserId: string): Promise<boolean> {
+    if (ids.length === 0) return false;
+    await this.initialize();
+    if (Capacitor.isNativePlatform() && this.db) {
+      const placeholders = ids.map(() => '?').join(', ');
+      await this.db.run(
+        `UPDATE log_autentikasi SET user_id = ? WHERE id IN (${placeholders});`,
+        [newUserId, ...ids]
+      );
+      return true;
+    } else {
+      const logs: AuthLogRecord[] = JSON.parse(localStorage.getItem('sqlite_log_autentikasi') || '[]');
+      const idSet = new Set(ids);
+      let updated = false;
+      for (const item of logs) {
+        if (idSet.has(item.id)) {
+          item.userId = newUserId;
+          updated = true;
+        }
+      }
+      if (updated) {
+        localStorage.setItem('sqlite_log_autentikasi', JSON.stringify(logs));
+      }
+      return updated;
+    }
+  }
+
+  public async getAuthLogs(limit = 500): Promise<AuthLogRecord[]> {
     await this.initialize();
     if (Capacitor.isNativePlatform() && this.db) {
       const res = await this.db.query(`SELECT * FROM log_autentikasi ORDER BY rowid DESC LIMIT ?;`, [limit]);
@@ -624,6 +657,70 @@ class DatabaseService {
       console.error('Gagal mengecek status registrasi user:', e);
       return false;
     }
+  }
+
+  // ==========================================
+  // SLOT PENYUSUP KHUSUS MODE ADMIN (2 SLOT LOKAL SQLITE, NON-FLASH)
+  // ==========================================
+  private getDefaultIntruderSlots(): IntruderSlot[] {
+    const now = formatLogTimestamp();
+    return [
+      { id: 1, name: 'Penyusup 1', updatedAt: now },
+      { id: 2, name: 'Penyusup 2', updatedAt: now },
+    ];
+  }
+
+  public async getIntruderSlots(): Promise<IntruderSlot[]> {
+    await this.initialize();
+    const fallback = this.getDefaultIntruderSlots();
+    try {
+      let raw: string | null = null;
+      if (Capacitor.isNativePlatform() && this.db) {
+        const res = await this.db.query(`SELECT value FROM user_security WHERE key = 'admin_intruder_slots' LIMIT 1;`);
+        if (res?.values && res.values.length > 0) {
+          raw = res.values[0].value;
+        }
+      } else {
+        const sec = JSON.parse(localStorage.getItem('sqlite_user_security') || '{}');
+        if (sec.admin_intruder_slots) raw = sec.admin_intruder_slots;
+      }
+
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed) && parsed.length > 0) {
+          return [1, 2].map((id) => {
+            const found = parsed.find((s: any) => s.id === id);
+            return found && typeof found.name === 'string' && found.name.trim()
+              ? { id, name: found.name.trim(), updatedAt: found.updatedAt || formatLogTimestamp() }
+              : fallback[id - 1];
+          });
+        }
+      }
+    } catch (e) {
+      console.error('Gagal memuat slot penyusup:', e);
+    }
+    return fallback;
+  }
+
+  public async saveIntruderSlotName(id: number, newName: string): Promise<IntruderSlot[]> {
+    await this.initialize();
+    const trimmed = newName.trim() || `Penyusup ${id}`;
+    const slots = await this.getIntruderSlots();
+    const now = formatLogTimestamp();
+    const updated = slots.map((s) => (s.id === id ? { ...s, name: trimmed, updatedAt: now } : s));
+    const serialized = JSON.stringify(updated);
+
+    if (Capacitor.isNativePlatform() && this.db) {
+      await this.db.run(
+        `INSERT OR REPLACE INTO user_security (key, value, updated_at) VALUES ('admin_intruder_slots', ?, ?);`,
+        [serialized, now]
+      );
+    } else {
+      const sec = JSON.parse(localStorage.getItem('sqlite_user_security') || '{}');
+      sec.admin_intruder_slots = serialized;
+      localStorage.setItem('sqlite_user_security', JSON.stringify(sec));
+    }
+    return updated;
   }
 
   // ==========================================
